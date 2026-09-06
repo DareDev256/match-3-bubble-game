@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // ── SW constants (mirrored from sw.js for isolated testing) ──────
-const CACHE_NAME = 'whatspoppin-v7';
+const CACHE_NAME = 'whatspoppin-v8';
 
 const CSP_POLICY = [
   "default-src 'self'",
@@ -15,9 +15,11 @@ const CSP_POLICY = [
   "font-src 'self'",
   "media-src 'self' blob:",
   "worker-src 'self'",
+  "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "frame-ancestors 'none'",
+  "upgrade-insecure-requests",
 ].join('; ');
 
 const OFFLINE_CSP = [
@@ -39,8 +41,12 @@ const ASSETS = [
 function hardenResponse(response) {
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
   if (response.headers.get('content-type')?.includes('text/html')) {
     headers.set('Content-Security-Policy', CSP_POLICY);
+    headers.set('X-Frame-Options', 'DENY');
   }
   return new Response(response.body, {
     status: response.status,
@@ -72,6 +78,14 @@ describe('CSP Policy constants', () => {
     expect(CSP_POLICY).toContain("script-src 'self' https://cdn.jsdelivr.net");
     expect(CSP_POLICY).not.toContain('unsafe-inline');
     expect(CSP_POLICY).not.toContain('unsafe-eval');
+  });
+
+  it('CSP_POLICY blocks plugin/embed content (object-src)', () => {
+    expect(CSP_POLICY).toContain("object-src 'none'");
+  });
+
+  it('CSP_POLICY forces HTTPS via upgrade-insecure-requests', () => {
+    expect(CSP_POLICY).toContain('upgrade-insecure-requests');
   });
 
   it('OFFLINE_CSP is maximally restrictive', () => {
@@ -180,6 +194,36 @@ describe('hardenResponse', () => {
     const hardened = hardenResponse(original);
     expect(hardened.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(hardened.headers.get('Content-Security-Policy')).toBeNull();
+  });
+
+  it('adds Referrer-Policy: no-referrer to all responses', () => {
+    const original = new Response('x', { headers: { 'Content-Type': 'text/plain' } });
+    const hardened = hardenResponse(original);
+    expect(hardened.headers.get('Referrer-Policy')).toBe('no-referrer');
+  });
+
+  it('adds Cross-Origin-Opener-Policy: same-origin to all responses', () => {
+    const original = new Response('x', { headers: { 'Content-Type': 'text/plain' } });
+    const hardened = hardenResponse(original);
+    expect(hardened.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+  });
+
+  it('adds Permissions-Policy to all responses', () => {
+    const original = new Response('x', { headers: { 'Content-Type': 'text/plain' } });
+    const hardened = hardenResponse(original);
+    expect(hardened.headers.get('Permissions-Policy')).toContain('camera=()');
+    expect(hardened.headers.get('Permissions-Policy')).toContain('payment=()');
+  });
+
+  it('adds X-Frame-Options: DENY to HTML responses only', () => {
+    const html = new Response('<html></html>', {
+      headers: { 'Content-Type': 'text/html; charset=UTF-8' },
+    });
+    const js = new Response('var x=1', {
+      headers: { 'Content-Type': 'application/javascript' },
+    });
+    expect(hardenResponse(html).headers.get('X-Frame-Options')).toBe('DENY');
+    expect(hardenResponse(js).headers.get('X-Frame-Options')).toBeNull();
   });
 });
 

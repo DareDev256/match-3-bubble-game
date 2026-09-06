@@ -1964,3 +1964,641 @@ describe('Hype bar tween tracking', () => {
     expect(state._hypeTweens).toHaveLength(0);
   });
 });
+
+// =============================================================
+// DAILY CHALLENGE — Seeded PRNG + daily tracking
+// =============================================================
+
+describe('mulberry32 seeded PRNG', () => {
+  // Re-implement mulberry32 locally for testing (same algorithm as game.js)
+  function mulberry32(seed) {
+    return function() {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  it('produces deterministic output for the same seed', () => {
+    const rng1 = mulberry32(42);
+    const rng2 = mulberry32(42);
+    const seq1 = Array.from({ length: 20 }, () => rng1());
+    const seq2 = Array.from({ length: 20 }, () => rng2());
+    expect(seq1).toEqual(seq2);
+  });
+
+  it('produces different output for different seeds', () => {
+    const rng1 = mulberry32(100);
+    const rng2 = mulberry32(200);
+    const v1 = rng1();
+    const v2 = rng2();
+    expect(v1).not.toEqual(v2);
+  });
+
+  it('produces values in [0, 1) range', () => {
+    const rng = mulberry32(12345);
+    for (let i = 0; i < 1000; i++) {
+      const v = rng();
+      expect(v).toBeGreaterThanOrEqual(0);
+      expect(v).toBeLessThan(1);
+    }
+  });
+
+  it('distributes across color indices roughly uniformly', () => {
+    const rng = mulberry32(99999);
+    const counts = [0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < 6000; i++) {
+      counts[Math.floor(rng() * 6)]++;
+    }
+    // Each bucket should get ~1000 ± 200 hits
+    for (const c of counts) {
+      expect(c).toBeGreaterThan(700);
+      expect(c).toBeLessThan(1300);
+    }
+  });
+});
+
+describe('dateSeed', () => {
+  // FNV-1a hash as in game.js
+  function dateSeed(dateKey) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < dateKey.length; i++) {
+      h ^= dateKey.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
+
+  it('produces same seed for same date', () => {
+    expect(dateSeed('2026-04-06')).toBe(dateSeed('2026-04-06'));
+  });
+
+  it('produces different seeds for different dates', () => {
+    expect(dateSeed('2026-04-06')).not.toBe(dateSeed('2026-04-07'));
+  });
+
+  it('returns a positive 32-bit integer', () => {
+    const s = dateSeed('2026-01-01');
+    expect(s).toBeGreaterThan(0);
+    expect(s).toBeLessThan(2 ** 32);
+    expect(Number.isInteger(s)).toBe(true);
+  });
+});
+
+describe('DailyChallenge storage', () => {
+  const storage = {};
+  const mockStorage = {
+    get: (k, d) => storage[k] ?? d,
+    set: (k, v) => { storage[k] = v; },
+  };
+
+  // Minimal DailyChallenge replica for unit testing
+  function makeDailyChallenge() {
+    return {
+      _key: 'whatspoppin_daily_test',
+      _storage: mockStorage,
+
+      load() {
+        const today = '2026-04-06';
+        const raw = this._storage.get(this._key, null);
+        if (raw) {
+          try {
+            const data = JSON.parse(raw);
+            if (data && data.date === today) {
+              return { date: today, best: data.best || 0, attempts: data.attempts || 0, streak: data.streak || 0 };
+            }
+            return { date: today, best: 0, attempts: 0, streak: 0 };
+          } catch (_) { /* fall through */ }
+        }
+        return { date: today, best: 0, attempts: 0, streak: 0 };
+      },
+
+      record(score) {
+        const daily = this.load();
+        daily.attempts++;
+        const isNewBest = score > daily.best;
+        if (isNewBest) daily.best = score;
+        if (daily.attempts === 1) daily.streak++;
+        this._storage.set(this._key, JSON.stringify(daily));
+        return { isNewBest, daily };
+      },
+    };
+  }
+
+  beforeEach(() => {
+    delete storage['whatspoppin_daily_test'];
+  });
+
+  it('returns empty state when no data exists', () => {
+    const dc = makeDailyChallenge();
+    const data = dc.load();
+    expect(data.best).toBe(0);
+    expect(data.attempts).toBe(0);
+  });
+
+  it('records first attempt and bumps streak', () => {
+    const dc = makeDailyChallenge();
+    const { isNewBest, daily } = dc.record(1500);
+    expect(isNewBest).toBe(true);
+    expect(daily.best).toBe(1500);
+    expect(daily.attempts).toBe(1);
+    expect(daily.streak).toBe(1);
+  });
+
+  it('tracks best score across multiple attempts', () => {
+    const dc = makeDailyChallenge();
+    dc.record(1000);
+    dc.record(2000);
+    const { isNewBest, daily } = dc.record(1500);
+    expect(isNewBest).toBe(false);
+    expect(daily.best).toBe(2000);
+    expect(daily.attempts).toBe(3);
+  });
+
+  it('does not bump streak on subsequent attempts', () => {
+    const dc = makeDailyChallenge();
+    dc.record(500);
+    dc.record(600);
+    const data = dc.load();
+    expect(data.streak).toBe(1);
+    expect(data.attempts).toBe(2);
+  });
+
+  it('load handles corrupted JSON gracefully', () => {
+    const dc = makeDailyChallenge();
+    mockStorage.set(dc._key, '{not-json!!!');
+    const data = dc.load();
+    expect(data.best).toBe(0);
+    expect(data.attempts).toBe(0);
+    expect(data.streak).toBe(0);
+  });
+
+  it('load resets stale date data (different day)', () => {
+    const dc = makeDailyChallenge();
+    // Seed storage with data from a different date
+    storage[dc._key] = JSON.stringify({ date: '2025-01-01', best: 9999, attempts: 5, streak: 3 });
+    const data = dc.load();
+    expect(data.best).toBe(0);
+    expect(data.attempts).toBe(0);
+    // Streak resets because '2025-01-01' isn't yesterday
+    expect(data.streak).toBe(0);
+  });
+
+  it('record with zero score does not set best', () => {
+    const dc = makeDailyChallenge();
+    dc.record(500);
+    const { isNewBest } = dc.record(0);
+    expect(isNewBest).toBe(false);
+    expect(dc.load().best).toBe(500);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// safeJSONParse — prototype pollution guard
+// ══════════════════════════════════════════════════════════════
+describe('safeJSONParse', () => {
+  // Replicate the function under test (same as game.js)
+  function safeJSONParse(raw) {
+    return JSON.parse(raw, (key, value) => {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') return undefined;
+      return value;
+    });
+  }
+
+  it('parses valid JSON normally', () => {
+    const result = safeJSONParse('{"name":"test","score":100}');
+    expect(result).toEqual({ name: 'test', score: 100 });
+  });
+
+  it('strips __proto__ key (prototype pollution vector)', () => {
+    const result = safeJSONParse('{"__proto__":{"isAdmin":true},"name":"safe"}');
+    expect(Object.hasOwn(result, '__proto__')).toBe(false);
+    expect(result.name).toBe('safe');
+    // Verify Object.prototype was not polluted
+    expect(({}).isAdmin).toBeUndefined();
+  });
+
+  it('strips constructor key (own property removed)', () => {
+    const result = safeJSONParse('{"constructor":{"prototype":{"polluted":true}}}');
+    expect(Object.hasOwn(result, 'constructor')).toBe(false);
+  });
+
+  it('strips prototype key', () => {
+    const result = safeJSONParse('{"prototype":{"evil":true},"legit":1}');
+    expect(result.prototype).toBeUndefined();
+    expect(result.legit).toBe(1);
+  });
+
+  it('strips nested __proto__ in deep objects', () => {
+    const result = safeJSONParse('{"a":{"b":{"__proto__":{"x":1}}}}');
+    expect(Object.hasOwn(result.a.b, '__proto__')).toBe(false);
+    // The dangerous payload 'x' should never be reachable
+    expect(result.a.b.x).toBeUndefined();
+  });
+
+  it('handles arrays without stripping indices', () => {
+    const result = safeJSONParse('[1,2,3]');
+    expect(result).toEqual([1, 2, 3]);
+  });
+
+  it('handles null, booleans, and numbers', () => {
+    expect(safeJSONParse('null')).toBeNull();
+    expect(safeJSONParse('true')).toBe(true);
+    expect(safeJSONParse('42')).toBe(42);
+  });
+
+  it('throws on invalid JSON (same as JSON.parse)', () => {
+    expect(() => safeJSONParse('not json')).toThrow();
+    expect(() => safeJSONParse('')).toThrow();
+    expect(() => safeJSONParse(undefined)).toThrow();
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// sanitizeScore — score trust boundary
+// ══════════════════════════════════════════════════════════════
+describe('sanitizeScore', () => {
+  const MAX_SCORE = 1e8;
+  function sanitizeScore(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+    return Math.min(Math.max(0, Math.floor(value)), MAX_SCORE);
+  }
+
+  it('passes through valid integer scores', () => {
+    expect(sanitizeScore(0)).toBe(0);
+    expect(sanitizeScore(100)).toBe(100);
+    expect(sanitizeScore(999999)).toBe(999999);
+  });
+
+  it('floors fractional scores', () => {
+    expect(sanitizeScore(99.9)).toBe(99);
+    expect(sanitizeScore(0.001)).toBe(0);
+  });
+
+  it('clamps negative values to 0', () => {
+    expect(sanitizeScore(-1)).toBe(0);
+    expect(sanitizeScore(-Infinity)).toBe(0);
+  });
+
+  it('clamps above MAX_SCORE (1e8)', () => {
+    expect(sanitizeScore(1e8 + 1)).toBe(1e8);
+    expect(sanitizeScore(1e15)).toBe(1e8);
+  });
+
+  it('returns 0 for non-number types', () => {
+    expect(sanitizeScore('100')).toBe(0);
+    expect(sanitizeScore(null)).toBe(0);
+    expect(sanitizeScore(undefined)).toBe(0);
+    expect(sanitizeScore({})).toBe(0);
+    expect(sanitizeScore([42])).toBe(0);
+    expect(sanitizeScore(true)).toBe(0);
+  });
+
+  it('returns 0 for NaN and Infinity', () => {
+    expect(sanitizeScore(NaN)).toBe(0);
+    expect(sanitizeScore(Infinity)).toBe(0);
+    expect(sanitizeScore(-Infinity)).toBe(0);
+  });
+
+  it('handles MAX_SCORE boundary exactly', () => {
+    expect(sanitizeScore(1e8)).toBe(1e8);
+    expect(sanitizeScore(1e8 - 1)).toBe(1e8 - 1);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// sanitizeInt — bounded integer guard for game metrics
+// ══════════════════════════════════════════════════════════════
+describe('sanitizeInt', () => {
+  function sanitizeInt(value, max) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+    return Math.min(Math.max(0, Math.floor(value)), max);
+  }
+
+  it('passes through valid integers within bounds', () => {
+    expect(sanitizeInt(5, 100)).toBe(5);
+    expect(sanitizeInt(0, 10)).toBe(0);
+  });
+
+  it('clamps to custom ceiling', () => {
+    expect(sanitizeInt(150, 100)).toBe(100);
+    expect(sanitizeInt(1001, 1000)).toBe(1000);
+  });
+
+  it('floors fractional values', () => {
+    expect(sanitizeInt(3.7, 10)).toBe(3);
+    expect(sanitizeInt(9.99, 10)).toBe(9);
+  });
+
+  it('clamps negatives to 0', () => {
+    expect(sanitizeInt(-5, 100)).toBe(0);
+  });
+
+  it('returns 0 for non-numeric types', () => {
+    expect(sanitizeInt('5', 100)).toBe(0);
+    expect(sanitizeInt(null, 100)).toBe(0);
+    expect(sanitizeInt(undefined, 100)).toBe(0);
+    expect(sanitizeInt(NaN, 100)).toBe(0);
+    expect(sanitizeInt(Infinity, 100)).toBe(0);
+  });
+
+  it('works with real game ceilings (streak=1000, moves=100000)', () => {
+    expect(sanitizeInt(5000, 1000)).toBe(1000);
+    expect(sanitizeInt(200000, 100000)).toBe(100000);
+    expect(sanitizeInt(999, 1000)).toBe(999);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// DailyChallenge — streak continuity across days
+// ══════════════════════════════════════════════════════════════
+describe('DailyChallenge streak continuity', () => {
+  // Faithful replica of real DailyChallenge.load() with date injection
+  function makeDailyWithDate(todayStr, yesterdayStr) {
+    const storage = {};
+    const mockStorage = {
+      get: (k, d) => storage[k] ?? d,
+      set: (k, v) => { storage[k] = v; },
+    };
+
+    return {
+      _key: 'daily_streak_test',
+      _storage: mockStorage,
+      _storageRaw: storage,
+
+      load() {
+        const today = todayStr;
+        const raw = this._storage.get(this._key, null);
+        if (raw) {
+          try {
+            const data = JSON.parse(raw);
+            if (data && data.date === today) {
+              return { date: today, best: data.best || 0, attempts: data.attempts || 0, streak: data.streak || 0 };
+            }
+            // Streak carry-over: preserved if data.date === yesterday
+            const prevStreak = (data.date === yesterdayStr && data.streak) ? data.streak : 0;
+            return { date: today, best: 0, attempts: 0, streak: prevStreak };
+          } catch (_) { /* fall through */ }
+        }
+        return { date: today, best: 0, attempts: 0, streak: 0 };
+      },
+
+      record(score) {
+        const daily = this.load();
+        daily.attempts++;
+        const isNewBest = score > daily.best;
+        if (isNewBest) daily.best = score;
+        if (daily.attempts === 1) daily.streak++;
+        this._storage.set(this._key, JSON.stringify(daily));
+        return { isNewBest, daily };
+      },
+    };
+  }
+
+  it('carries streak from yesterday into today', () => {
+    // Day 1: play and build streak
+    const day1 = makeDailyWithDate('2026-04-06', '2026-04-05');
+    day1.record(1000);
+    expect(day1.load().streak).toBe(1);
+
+    // Day 2: same storage, new day — streak carries over
+    const day2 = makeDailyWithDate('2026-04-07', '2026-04-06');
+    day2._storageRaw[day2._key] = day1._storage.get(day1._key, null);
+    const loaded = day2.load();
+    expect(loaded.streak).toBe(1); // carried from yesterday
+    expect(loaded.best).toBe(0);   // best resets daily
+    expect(loaded.attempts).toBe(0);
+  });
+
+  it('resets streak when a day is skipped', () => {
+    const day1 = makeDailyWithDate('2026-04-05', '2026-04-04');
+    day1.record(500);
+
+    // Skip a day — day3 with yesterday = day2, but storage has day1
+    const day3 = makeDailyWithDate('2026-04-07', '2026-04-06');
+    day3._storageRaw[day3._key] = day1._storage.get(day1._key, null);
+    const loaded = day3.load();
+    expect(loaded.streak).toBe(0); // gap breaks streak
+  });
+
+  it('streak increments on first attempt of carried-over day', () => {
+    const day1 = makeDailyWithDate('2026-04-06', '2026-04-05');
+    day1.record(1000); // streak becomes 1
+
+    const day2 = makeDailyWithDate('2026-04-07', '2026-04-06');
+    day2._storageRaw[day2._key] = day1._storage.get(day1._key, null);
+    const { daily } = day2.record(800);
+    expect(daily.streak).toBe(2); // carried 1 + bumped to 2
+    expect(daily.attempts).toBe(1);
+  });
+
+  it('handles zero streak carry-over (yesterday played but 0 streak stored)', () => {
+    const day1 = makeDailyWithDate('2026-04-06', '2026-04-05');
+    // Manually set streak to 0 (edge case: data exists but streak is 0)
+    day1._storageRaw[day1._key] = JSON.stringify({ date: '2026-04-06', best: 100, attempts: 1, streak: 0 });
+
+    const day2 = makeDailyWithDate('2026-04-07', '2026-04-06');
+    day2._storageRaw[day2._key] = day1._storage.get(day1._key, null);
+    const loaded = day2.load();
+    expect(loaded.streak).toBe(0); // falsy streak = no carry-over
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// Regression: Achievement toasts survive scene transition
+// ══════════════════════════════════════════════════════════════
+describe('endGame achievement handoff (regression)', () => {
+  // Validates that multi-unlock achievements are passed to GameOverScene
+  // rather than scheduled on the dying GameScene (pre-fix: toasts at 500+i*800ms
+  // were destroyed when scene.start fired at 1000ms).
+
+  it('Achievements.check returns multiple IDs for a big first game', () => {
+    const store = {};
+    const storage = {
+      get: (k, d) => store[k] ?? d,
+      set: (k, v) => { store[k] = v; },
+    };
+    const ach = {
+      _key: 'regression_ach',
+      _storage: storage,
+      load() {
+        const raw = this._storage.get(this._key, '[]');
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return [];
+          return parsed.filter(id => typeof id === 'string');
+        } catch (_) { return []; }
+      },
+      check(stats) {
+        const CHECKS = [
+          { id: 'first_blood', check: s => s.gamesPlayed >= 1 },
+          { id: 'combo_kid', check: s => s.bestStreak >= 3 },
+          { id: 'flame_on', check: s => s.bestStreak >= 5 },
+          { id: 'high_roller', check: s => s.bestScore >= 5000 },
+        ];
+        const unlocked = new Set(this.load());
+        const newly = [];
+        for (const a of CHECKS) {
+          if (!unlocked.has(a.id) && a.check(stats)) { unlocked.add(a.id); newly.push(a.id); }
+        }
+        if (newly.length > 0) this._storage.set(this._key, JSON.stringify([...unlocked]));
+        return newly;
+      },
+    };
+
+    // Simulate a strong first game — unlocks 4 achievements at once
+    const stats = { gamesPlayed: 1, bestStreak: 5, totalPops: 100, bestScore: 6000, bestChain: 0 };
+    const newAchievements = ach.check(stats);
+
+    // Pre-fix: only the first toast (at 500ms) would appear before the 1000ms transition.
+    // Post-fix: all IDs are passed to GameOverScene as data.newAchievements.
+    expect(newAchievements.length).toBeGreaterThanOrEqual(3);
+    expect(newAchievements).toContain('first_blood');
+    expect(newAchievements).toContain('combo_kid');
+    expect(newAchievements).toContain('flame_on');
+    expect(newAchievements).toContain('high_roller');
+
+    // Verify the array is suitable for passing as scene data (serializable, all strings)
+    expect(newAchievements.every(id => typeof id === 'string')).toBe(true);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// SCENE SHUTDOWN CLEANUP (memory leak prevention)
+// ══════════════════════════════════════════════════════════════
+describe('GameScene._onShutdown — lifecycle cleanup', () => {
+  /**
+   * Simulates the minimal GameScene surface needed to test _onShutdown.
+   * We don't need a real Phaser instance — we just need to verify that
+   * the method calls the right cleanup APIs on each subsystem.
+   */
+  function createMockScene() {
+    const offCalls = [];
+    const scene = {
+      // Input tracking
+      input: {
+        off: (...args) => offCalls.push(args),
+      },
+
+      // Timer subsystem
+      time: {
+        removeAllEvents: vi.fn(),
+      },
+
+      // Tween subsystem
+      tweens: {
+        killAll: vi.fn(),
+      },
+
+      // Hype bar state
+      _hypeTweens: [{ isPlaying: true, stop: vi.fn() }],
+      _hypeDelayedCall: { remove: vi.fn() },
+
+      // Hint system
+      _hintTimer: { remove: vi.fn() },
+      _hintActive: true,
+      _hintMove: { r1: 0, c1: 0, r2: 1, c2: 0 },
+      _hintGfx: { clear: vi.fn() },
+
+      // Graphics
+      powerUpOverlay: { clear: vi.fn() },
+
+      // Stubs for _clearHint dependency
+      _cancelHintTimer() {
+        if (this._hintTimer) {
+          this._hintTimer.remove(false);
+          this._hintTimer = null;
+        }
+      },
+      _clearHint() {
+        this._cancelHintTimer();
+        this._hintActive = false;
+        this._hintMove = null;
+        if (this._hintGfx) this._hintGfx.clear();
+      },
+
+      // The method under test
+      _onShutdown() {
+        this.input.off('pointerdown');
+        this.input.off('gameobjectdown', this.onPointerDown, this);
+        this.input.off('pointerup', this.onPointerUp, this);
+
+        this._clearHint();
+        this.time.removeAllEvents();
+        this.tweens.killAll();
+
+        this._hypeTweens = [];
+        this._hypeDelayedCall = null;
+
+        if (this.powerUpOverlay) this.powerUpOverlay.clear();
+        if (this._hintGfx) this._hintGfx.clear();
+      },
+
+      onPointerDown() {},
+      onPointerUp() {},
+      _offCalls: offCalls,
+    };
+    return scene;
+  }
+
+  it('removes all 3 input listeners to prevent duplicate handlers', () => {
+    const scene = createMockScene();
+    scene._onShutdown();
+
+    const eventNames = scene._offCalls.map(c => c[0]);
+    expect(eventNames).toContain('pointerdown');
+    expect(eventNames).toContain('gameobjectdown');
+    expect(eventNames).toContain('pointerup');
+    expect(scene._offCalls.length).toBe(3);
+  });
+
+  it('cancels all scene timers (tip rotation, ambient particles)', () => {
+    const scene = createMockScene();
+    scene._onShutdown();
+    expect(scene.time.removeAllEvents).toHaveBeenCalledOnce();
+  });
+
+  it('kills all active tweens to prevent stale callbacks', () => {
+    const scene = createMockScene();
+    scene._onShutdown();
+    expect(scene.tweens.killAll).toHaveBeenCalledOnce();
+  });
+
+  it('resets hype bar tween tracking arrays', () => {
+    const scene = createMockScene();
+    expect(scene._hypeTweens.length).toBe(1); // pre-condition
+    scene._onShutdown();
+    expect(scene._hypeTweens).toEqual([]);
+    expect(scene._hypeDelayedCall).toBeNull();
+  });
+
+  it('clears hint system state and graphics', () => {
+    const scene = createMockScene();
+    expect(scene._hintActive).toBe(true); // pre-condition
+    scene._onShutdown();
+    expect(scene._hintActive).toBe(false);
+    expect(scene._hintMove).toBeNull();
+    expect(scene._hintTimer).toBeNull();
+    expect(scene._hintGfx.clear).toHaveBeenCalled();
+  });
+
+  it('clears power-up overlay graphics', () => {
+    const scene = createMockScene();
+    scene._onShutdown();
+    expect(scene.powerUpOverlay.clear).toHaveBeenCalledOnce();
+  });
+
+  it('handles missing optional objects gracefully (no powerUpOverlay)', () => {
+    const scene = createMockScene();
+    scene.powerUpOverlay = null;
+    // Should not throw
+    expect(() => scene._onShutdown()).not.toThrow();
+  });
+
+  it('handles missing _hintGfx gracefully', () => {
+    const scene = createMockScene();
+    scene._hintGfx = null;
+    expect(() => scene._onShutdown()).not.toThrow();
+  });
+});

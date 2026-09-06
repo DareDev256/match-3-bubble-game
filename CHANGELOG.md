@@ -1,5 +1,122 @@
 # Changelog
 
+## [0.17.0] — 2026-04-13
+
+### Added
+- **Ripple shockwave system** — Every bubble pop now sends a physics-inspired ripple through neighboring bubbles. Nearby cells wobble outward proportional to proximity with a propagation delay that creates a visible wavefront. An expanding color-matched ring emanates from each pop point. Intensity scales with streak tier: casual pops produce subtle 2-cell ripples, while 12x LEGENDARY streaks send 4-cell shockwaves with 20% scale pulses. Power-up activations trigger amplified ripples — BOMB sends a heavy 0.85-intensity blast, NUKE radiates maximum intensity from grid center. Uses yoyo tweens so visual displacement never corrupts grid state. The effect transforms the board from isolated sprite pops into a connected, fluid system
+
+## [0.16.2] — 2026-04-13
+
+### Changed
+- **Extracted `_scanAxisRuns` helper** — The duplicated horizontal/vertical run-scanning logic in `findAllMatches()` now shares a single parameterized implementation. Outer/inner axis, cell lookup, and key generation are passed as arguments, eliminating the mirrored loop blocks
+- **Extracted `_trySwapForMatch` helper** — The swap-check-revert pattern (swap grid data → find matches → revert) was repeated verbatim across `hasPossibleMoves()`, `_findFirstValidMove()`, and `_computeMatchPreview()`. Now a single 3-line method centralizes this, making each caller a clean one-liner
+- **Unified `hasPossibleMoves` → `_findFirstValidMove`** — `hasPossibleMoves()` was a full copy of `_findFirstValidMove()` that discarded the result. It now delegates with `return this._findFirstValidMove() !== null`, eliminating 14 lines of duplicated scan logic
+
+## [0.16.1] — 2026-04-12
+
+### Security
+- **CSP hardened** — Added `object-src 'none'` directive to block Flash/Java plugin embedding (OWASP A05:2021 Security Misconfiguration). Added `upgrade-insecure-requests` to force HTTPS on all subresource loads. Applied to both `index.html` meta tag and SW `CSP_POLICY` constant
+- **Network response hardening** — `hardenResponse()` now wraps network-fetched responses, not just cached ones. Previously, first-visit responses bypassed security header injection (X-Content-Type-Options, Referrer-Policy, COOP, Permissions-Policy, CSP). All fetch paths now produce uniformly hardened responses
+- **Test coverage** — 2 new CSP integrity tests verify `object-src` and `upgrade-insecure-requests` directives (325 → 327 total)
+
+## [0.16.0] — 2026-04-12
+
+### Added
+- **Match Preview system** — When a bubble is selected, valid swap targets are highlighted with color-matched glow rings and breathing directional chevrons. Uses simulated swaps against the existing match-finding engine to preview which adjacent moves will produce matches. Renders via a dedicated graphics layer in the update loop with sine-wave pulsing for organic feel. Clears automatically on deselect, swap execution, pause, game over, and scene shutdown. Integrates with existing lifecycle cleanup to prevent memory leaks
+
+## [0.15.2] — 2026-04-12
+
+### Added
+- **AudioEngine test suite** — 46 tests covering the previously untested 480-LOC audio module. Tests Web Audio API state machine (init idempotency, graceful fallback), context recovery (`resume()` promise serialization, deferred bg beat on suspended→running transition), playback guards (all 6 SFX methods silently no-op when context unavailable), `playPop` melodic escalation with streak-triggered harmonics, `playStreakHit` tier routing across all 4 thresholds (Nice/Fire/Godlike/Legendary), mute/unmute gain ramping with `toggleMute` round-trip, bg beat lifecycle (start/stop/idempotency/suspend recovery), and `makeDistortionCurve` mathematical properties (antisymmetry, zero crossing, saturation scaling). Total test count: 279 → 325
+
+## [0.15.1] — 2026-04-11
+
+### Fixed
+- **Race condition in scene transitions** — Multiple competing `scene.start()` calls could fire simultaneously during game-over, causing corrupted state or blank screens. Three overlapping paths existed: (1) `endGame()` queues `scene.start('GameOverScene')` after a 1000ms delay, (2) pause menu RESTART calls `scene.restart()` immediately, (3) pause menu EXIT calls `scene.start('TitleScene')` immediately. If the timer expired while the pause menu was open, both `endGame` and the button callback would race to transition. Added a `_transitioning` lock flag to `GameScene` that gates all scene transition call sites — `endGame`, pause RESTART, and pause EXIT now check and set the lock atomically, ensuring only one transition wins. Also hardened `createButton` globally with a one-shot guard (`disableInteractive()` after first activation) to prevent double-tap from firing any scene button callback twice across all scenes
+
+## [0.15.0] — 2026-04-11
+
+### Added
+- **Character Gallery ("THE CREW")** — New scene accessible from the title menu showcasing all 4 procedural characters (Kira, Blaze, Ronin, Empress) in a 2×2 card layout. Unlocked characters are drawn in full color with idle bob animation, name, title, and streak badge. Locked characters appear as dim silhouettes with a lock icon, pulsing streak requirement, and "TO UNLOCK" label. Includes an animated unlock progress bar, "✦ FULL ROSTER ✦" badge when all characters are collected, and a new gameplay tip directing players to the gallery
+- **Title menu updated** — "THE CREW" button between Achievements and Hall of Fame shows live unlock count (e.g. "2 / 4 characters unlocked") with orange flame accent
+
+## [0.14.4] — 2026-04-11
+
+### Fixed
+- **Memory leak on scene restart/transition** — GameScene had no `shutdown` lifecycle handler, so input listeners (`pointerdown`, `gameobjectdown`, `pointerup`), looping timers (tip rotation every 8s, ambient particles every 2s), and active tweens survived across `scene.restart()` and `scene.start()` calls. After 5+ rounds, duplicate handlers caused phantom swaps, orphaned timers burned CPU, and memory grew unbounded on mobile. Added `_onShutdown()` method wired to Phaser's `shutdown` event that cleans up all input listeners, cancels all scene timers, kills active tweens, resets hype bar tracking, and clears hint/graphics state
+- **8 new unit tests** (271 → 279 total) validating shutdown cleanup: input listener removal, timer cancellation, tween teardown, hype bar reset, hint system clearing, graphics cleanup, and graceful handling of null optional objects
+
+## [0.14.3] — 2026-04-09
+
+### Security
+- **Upgraded Vite 8.0.0 → 8.0.8** — Patched 3 HIGH severity vulnerabilities: path traversal in optimized deps `.map` handling (GHSA-4w7w-66w2-5vf9), `server.fs.deny` bypass via queries (GHSA-v2wj-q39q-566r), arbitrary file read via dev server WebSocket (GHSA-p9ff-h696-f583)
+- **Hardened service worker response headers** — `hardenResponse` now injects `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy` (camera/mic/geo/payment denied), and `X-Frame-Options: DENY` on HTML responses. Cache version bumped to v8
+- **4 new security header tests** — Validates Referrer-Policy, COOP, Permissions-Policy, and X-Frame-Options injection in `hardenResponse`
+
+## [0.14.2] — 2026-04-09
+
+### Added
+- **Audio Engine deep-dive in README** — Portfolio-grade documentation for `src/audio.js`: synthesis architecture (`_tone`/`_noise` voice primitives), all 8 sound effects with frequency/waveform breakdowns, the 75 BPM lo-fi beat loop scheduling, memory management, and AudioContext resilience patterns. Turns the most technically impressive module from a one-liner into a proper showcase
+
+## [0.14.1] — 2026-04-08
+
+### Fixed
+- **Race condition in score accumulation** — `calculateMatchScore` was mutating `this.score` directly despite its "pure calculation, no side effects" contract. During cascade chains (recursive `time.delayedCall`), if `endGame` fired mid-cascade (timer expiry or exit-to-menu), delayed callbacks could write to `this.score` after game-over, corrupting the final saved score. Extracted mutation into a new `addScore(points)` method that gates on `gameOver`/`isPaused` state and sanitizes through `sanitizeScore` before accumulating. `calculateMatchScore` is now truly pure — safe for replays, predictions, and testing
+
+## [0.14.0] — 2026-04-08
+
+### Added
+- **Hint system** — After 4 seconds of inactivity, the game highlights a valid move with breathing glow rings around two swappable bubbles. A subtle connecting line shows the swap direction. Hints use color-matched outer glow + white inner ring with smooth sine-wave pulsing. Automatically clears on any interaction (tap, swipe), pauses with the game, and restarts after cascades, reshuffles, and failed swaps. Zero performance overhead when inactive.
+- **New gameplay tip** — "Stuck? Wait a moment and the game will hint a valid move" added to the rotating tips pool
+
+## [0.13.4] — 2026-04-07
+
+### Added
+- **26 new unit tests** for previously untested persistence and pure logic layers (241 → 267 total):
+  - `SafeStorage` (8 tests): checksum round-trip, tamper detection, missing checksum rejection, missing key fallback, integer parsing, negative clamping, non-numeric fallback, checksum determinism
+  - `CareerStats` (5 tests): default loading, single-game recording, best-of accumulation across games, sanitization of unknown keys / overflow / Infinity, rejection of arrays and primitives
+  - `HallOfFame` (6 tests): zero-score rejection, descending rank sort, 10-entry cap with displacement, 1-indexed rank return, invalid mode sanitization, malformed date fallback
+  - `mulberry32 PRNG` (3 tests): deterministic sequence from same seed, [0,1) output bounds, divergent sequences from different seeds
+  - `getStreakTier` (4 tests): null below minimum, exact boundary matching, highest-tier selection between boundaries
+
+## [0.13.3] — 2026-04-07
+
+### Fixed
+- **Achievement toasts killed by scene transition** — When multiple achievements unlocked in a single game (common for first-time players), toasts were scheduled on the dying GameScene at 500+i×800ms intervals but the scene transition fired at a fixed 1000ms, destroying all pending toasts. Only the first toast ever appeared, and even that was cut short (500ms visible vs 3100ms full animation). Achievement IDs are now passed to GameOverScene and toasts display after the score count-up animation, giving every unlock its full slide-in → hold → fade-out lifecycle
+
+### Added
+- **Regression test** for multi-achievement handoff — Validates that `Achievements.check()` returns all simultaneously-unlocked IDs as a serializable string array suitable for scene data transfer (242 total tests)
+
+## [0.13.2] — 2026-04-07
+
+### Added
+- **28 new unit tests** covering three previously untested critical paths (213 → 241 total):
+  - `safeJSONParse` — Prototype pollution guard (8 tests): `__proto__`, `constructor`, `prototype` key stripping, nested depth, arrays, primitives, invalid JSON throws
+  - `sanitizeScore` — Score trust boundary (9 tests): valid passthrough, floor fractionals, clamp negatives, clamp above MAX_SCORE (1e8), reject non-number types, NaN, Infinity, boundary exactness
+  - `sanitizeInt` — Bounded integer guard (7 tests): valid range, custom ceiling clamp, floor fractionals, negative clamp, non-numeric rejection, streak ceiling (1000), move ceiling (100000)
+  - `DailyChallenge` streak continuity (4 tests): carry streak from yesterday, reset on skipped day, increment on carried-over day, zero-streak carry-over edge case
+  - `DailyChallenge` robustness (3 tests): corrupted JSON recovery, stale date reset, zero-score record rejection
+
+## [0.13.1] — 2026-04-06
+
+### Security
+- **Score input sanitization** — Added `sanitizeScore()` and `sanitizeInt()` boundary validators that reject non-finite, non-numeric, and out-of-range values at every score entry point. Prevents NaN/Infinity propagation and overflow corruption in localStorage persistence
+- **DailyChallenge.record** — Score parameter now validated before comparison and storage (previously accepted raw untyped input)
+- **CareerStats.record** — All `gameData` fields (score, pops, bestStreak, bestChain, fevers) sanitized BEFORE arithmetic operations, closing a corruption vector where non-numeric inputs could poison cumulative stats via `+=`
+- **saveHighScore** — Replaced manual `Math.max(0, Math.floor())` with `sanitizeScore()` which adds `Number.isFinite` check — `Infinity` no longer bypasses the guard
+- **Score accumulation cap** — `calculateMatchScore` now clamps `this.score` to `MAX_SCORE` (100M) on every addition, preventing overflow in unbounded Zen Mode sessions
+- **shareScore hardening** — All destructured parameters validated and mode whitelist-checked before entering Web Share API / clipboard text
+
+## [0.13.0] — 2026-04-06
+
+### Added
+- **Daily Challenge mode** — A seeded daily puzzle where every player gets the same board layout. Uses mulberry32 PRNG seeded with an FNV-1a hash of today's date for deterministic grid generation. Features daily best score tracking, play streak counter (consecutive days played), and daily-specific GameOver badge with "NEW DAILY BEST" / streak display
+- **Daily Challenge button** on Title Screen with today's date, best score, and streak count
+- **Daily mode in share card** — Share results include "Daily [date]" mode label
+- **DAILY GRIND achievement** — Unlocks after playing 7 Daily Challenges (streak-based)
+- **Daily tip** — Rotating gameplay tip about the Daily Challenge feature
+- **11 unit tests** covering mulberry32 PRNG determinism/range/distribution, FNV-1a date hashing consistency, and DailyChallenge storage (load/record/streak/best tracking) — 202 → 213 total tests
+
 ## [0.12.4] — 2026-04-05
 
 ### Fixed

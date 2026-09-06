@@ -1,5 +1,5 @@
 // Service Worker for offline play
-const CACHE_NAME = 'whatspoppin-v7';
+const CACHE_NAME = 'whatspoppin-v8';
 
 // Canonical CSP — applied to all synthesized responses
 const CSP_POLICY = [
@@ -11,9 +11,11 @@ const CSP_POLICY = [
   "font-src 'self'",
   "media-src 'self' blob:",
   "worker-src 'self'",
+  "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "frame-ancestors 'none'",
+  "upgrade-insecure-requests",
 ].join('; ');
 
 // Strict CSP for synthesized offline page — no unsafe-inline needed, styles are pre-cached
@@ -60,7 +62,8 @@ self.addEventListener('fetch', (event) => {
             caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
           }
         }
-        return response;
+        // Harden network responses — not just cached ones
+        return hardenResponse(response);
       }).catch(() => {
         // Network failure with no cache — return a CSP-protected offline response
         if (event.request.destination === 'document') {
@@ -90,9 +93,13 @@ self.addEventListener('fetch', (event) => {
 function hardenResponse(response) {
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
   // Apply CSP to document responses from our origin
   if (response.headers.get('content-type')?.includes('text/html')) {
     headers.set('Content-Security-Policy', CSP_POLICY);
+    headers.set('X-Frame-Options', 'DENY');
   }
   return new Response(response.body, {
     status: response.status,

@@ -32,6 +32,33 @@ const HYPE_BAR_HEIGHT = 120;
 const MIN_MATCH = 3;
 const GAME_TIME = 90; // seconds
 
+// Maximum score value — prevents Infinity/overflow in long Zen sessions
+// and caps tampered values entering storage. 100 million matches HallOfFame ceiling.
+const MAX_SCORE = 1e8;
+
+/**
+ * Sanitize a numeric score at any trust boundary.
+ * Rejects non-finite / non-numeric inputs, floors to integer, clamps to [0, MAX_SCORE].
+ * @param {*} value - Raw score value (possibly tampered or overflowed)
+ * @returns {number} Safe integer in [0, MAX_SCORE]
+ */
+function sanitizeScore(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.min(Math.max(0, Math.floor(value)), MAX_SCORE);
+}
+
+/**
+ * Sanitize a non-negative integer with a custom ceiling.
+ * Used for streak, chain, pop counts, and other bounded game metrics.
+ * @param {*} value - Raw numeric value
+ * @param {number} max - Upper bound
+ * @returns {number} Safe integer in [0, max]
+ */
+function sanitizeInt(value, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.min(Math.max(0, Math.floor(value)), max);
+}
+
 const COLORS = [
   0x9b59b6, // Royal purple
   0xe74c3c, // Fire red
@@ -60,6 +87,95 @@ const ADLIBS = {
 const UI_FONT = '"Segoe UI", system-ui, sans-serif';
 
 // =============================================================
+// SEEDED PRNG — Deterministic random for Daily Challenge
+// =============================================================
+
+/**
+ * Mulberry32 — fast 32-bit seeded PRNG.
+ * Returns a function that produces floats in [0, 1) deterministically.
+ * Used to give every player the same Daily Challenge board.
+ * @param {number} seed - 32-bit integer seed
+ * @returns {function(): number} Deterministic random [0, 1)
+ */
+function mulberry32(seed) {
+  return function() {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+/** Get today's date string in YYYY-MM-DD format (local time) */
+function todayDateKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Convert a date key to a deterministic 32-bit seed */
+function dateSeed(dateKey) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < dateKey.length; i++) {
+    h ^= dateKey.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+// =============================================================
+// DAILY CHALLENGE — One seeded puzzle per day
+// =============================================================
+const DailyChallenge = {
+  _key: 'whatspoppin_daily',
+  _storage: SafeStorage,
+
+  /** Load today's daily data (resets if stale) */
+  load() {
+    const today = todayDateKey();
+    const raw = this._storage.get(this._key, null);
+    if (raw) {
+      try {
+        const data = safeJSONParse(raw);
+        if (data && data.date === today) {
+          return { date: today, best: data.best || 0, attempts: data.attempts || 0, streak: data.streak || 0 };
+        }
+        // New day — carry over streak if yesterday was played
+        const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
+        const ydKey = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
+        const prevStreak = (data.date === ydKey && data.streak) ? data.streak : 0;
+        return { date: today, best: 0, attempts: 0, streak: prevStreak };
+      } catch (_) { /* fall through */ }
+    }
+    return { date: today, best: 0, attempts: 0, streak: 0 };
+  },
+
+  /** Record a daily attempt. Returns { isNewBest, daily } */
+  record(score) {
+    const safe = sanitizeScore(score);
+    const daily = this.load();
+    daily.attempts++;
+    const isNewBest = safe > daily.best;
+    if (isNewBest) daily.best = safe;
+    // Bump streak on first attempt of the day
+    if (daily.attempts === 1) daily.streak++;
+    this._storage.set(this._key, JSON.stringify(daily));
+    return { isNewBest, daily };
+  },
+
+  /** Create a seeded PRNG for today's board */
+  rng() {
+    return mulberry32(dateSeed(todayDateKey()));
+  },
+
+  /** Format today's date for display: "APR 6" */
+  displayDate() {
+    const months = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+    const d = new Date();
+    return `${months[d.getMonth()]} ${d.getDate()}`;
+  },
+};
+
+// =============================================================
 // SHARED UTILITIES — DRY helpers used across all scenes
 // =============================================================
 
@@ -83,10 +199,14 @@ function getStreakTier(value) {
  * @param {object} data - { score, bestStreak, bestChain, moves, mode }
  */
 async function shareScore(data) {
-  const { score, bestStreak, bestChain, moves, mode } = data;
+  const score = sanitizeScore(data.score);
+  const bestStreak = sanitizeInt(data.bestStreak, 1000);
+  const bestChain = sanitizeInt(data.bestChain, 1000);
+  const moves = sanitizeInt(data.moves, 100000);
+  const mode = data.mode === 'zen' ? 'zen' : data.mode === 'daily' ? 'daily' : 'timed';
   const tier = getStreakTier(bestStreak);
   const tierLabel = tier ? tier.label : 'ROOKIE';
-  const modeLabel = mode === 'zen' ? 'Zen' : 'Timed';
+  const modeLabel = mode === 'daily' ? `Daily ${DailyChallenge.displayDate()}` : mode === 'zen' ? 'Zen' : 'Timed';
   const avgPerMove = moves > 0 ? Math.round(score / moves) : 0;
   const chainStr = (bestChain || 0) > 0 ? `${bestChain}x chain` : '';
 
@@ -144,9 +264,10 @@ function textStyle(size, color, extra = {}) {
  * @returns {boolean} True if a new record was set
  */
 function saveHighScore(score) {
+  const safe = sanitizeScore(score);
   const current = SafeStorage.getInt('whatspoppin_highscore', 0);
-  if (score > current) {
-    SafeStorage.set('whatspoppin_highscore', Math.max(0, Math.floor(score)).toString());
+  if (safe > current) {
+    SafeStorage.set('whatspoppin_highscore', safe.toString());
     return true;
   }
   return false;
@@ -205,19 +326,26 @@ const CareerStats = {
   },
 
   record(gameData) {
+    // Sanitize all inputs at the trust boundary BEFORE arithmetic
+    const gScore   = sanitizeScore(gameData.score);
+    const gPops    = sanitizeInt(gameData.pops, 1e6);
+    const gStreak  = sanitizeInt(gameData.bestStreak, 1000);
+    const gChain   = sanitizeInt(gameData.bestChain, 1000);
+    const gFevers  = sanitizeInt(gameData.fevers, 10000);
+
     const stats = this.load();
     stats.gamesPlayed++;
-    stats.totalScore += gameData.score;
-    stats.totalPops += gameData.pops;
+    stats.totalScore += gScore;
+    stats.totalPops += gPops;
     const newRecords = {
-      streak: gameData.bestStreak > stats.bestStreak,
-      score: gameData.score > stats.bestScore,
-      chain: (gameData.bestChain || 0) > stats.bestChain,
+      streak: gStreak > stats.bestStreak,
+      score: gScore > stats.bestScore,
+      chain: gChain > stats.bestChain,
     };
-    stats.bestStreak = Math.max(stats.bestStreak, gameData.bestStreak);
-    stats.bestScore = Math.max(stats.bestScore, gameData.score);
-    stats.bestChain = Math.max(stats.bestChain, gameData.bestChain || 0);
-    stats.totalFevers += gameData.fevers || 0;
+    stats.bestStreak = Math.max(stats.bestStreak, gStreak);
+    stats.bestScore = Math.max(stats.bestScore, gScore);
+    stats.bestChain = Math.max(stats.bestChain, gChain);
+    stats.totalFevers += gFevers;
     // Re-sanitize before persisting to enforce bounds after arithmetic
     const sanitized = this._sanitize(stats);
     this._storage.set(this._key, JSON.stringify(sanitized));
@@ -241,7 +369,7 @@ const HallOfFame = {
     if (score === 0) return null;
     const streak = typeof e.streak === 'number' && Number.isFinite(e.streak)
       ? Math.min(Math.max(0, Math.floor(e.streak)), 1000) : 0;
-    const mode = e.mode === 'zen' ? 'zen' : 'timed';
+    const mode = e.mode === 'zen' ? 'zen' : e.mode === 'daily' ? 'daily' : 'timed';
     const date = typeof e.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.date)
       ? e.date : new Date().toISOString().slice(0, 10);
     return { score, streak, mode, date };
@@ -288,6 +416,7 @@ const ACHIEVEMENTS = [
   { id: 'high_roller', name: 'HIGH ROLLER', desc: 'Score 5,000+ in one game', icon: 'crown', color: 0xf1c40f, check: s => s.bestScore >= 5000 },
   { id: 'chain_gang', name: 'CHAIN GANG', desc: 'Trigger a 4x cascade chain', icon: 'fire', color: 0x00e5ff, check: s => s.bestChain >= 4 },
   { id: 'fever_pitch', name: 'FEVER PITCH', desc: 'Activate Fever Mode', icon: 'fire', color: 0xff2222, check: s => s.totalFevers >= 1 },
+  { id: 'daily_grind', name: 'DAILY GRIND', desc: 'Play 7 Daily Challenges', icon: 'star', color: 0x00e5ff, check: () => DailyChallenge.load().streak >= 7 },
 ];
 
 const Achievements = {
@@ -473,7 +602,13 @@ function createButton(scene, opts) {
   hitZone.on('pointerout', () => {
     drawBg(0x1a1a2e, defaultBorder ? 0x3a3a5e : borderColor, defaultBorder ? 0.8 : 0.4);
   });
-  hitZone.on('pointerdown', callback);
+  // Guard against double-tap: disable the hit zone after first activation.
+  // Prevents duplicate scene.start() calls from rapid taps.
+  hitZone.on('pointerdown', () => {
+    if (!hitZone.input || !hitZone.input.enabled) return;
+    hitZone.disableInteractive();
+    callback();
+  });
 }
 
 const TIPS = [
@@ -485,11 +620,14 @@ const TIPS = [
   'L-shaped or T-shaped matches create a COLOR NUKE — wipes all of one color',
   'Streaks multiply your score — keep the chain going for big points',
   'Hit 3x streak to meet Kira, 5x for Blaze, 8x for Ronin, 12x for Empress',
+  'Check THE CREW from the menu to see your unlocked characters',
   'Look at the bottom of the board first — matches there create more cascades',
   'In Timed mode, speed matters more than perfection — keep moving',
   'Power-up bubbles activate when matched — save them for the right moment',
   'No valid moves? The board auto-shuffles — no penalty',
+  'Stuck? Wait a moment and the game will hint a valid move',
   'Fill the Fever meter with matches — 2X score for 8 seconds when it peaks',
+  'Daily Challenge gives everyone the same board — compare scores with friends',
 ];
 
 // =============================================================
@@ -604,8 +742,19 @@ class TitleScene extends Phaser.Scene {
       callback: () => this.scene.start('GameScene', { mode: 'zen' }),
     });
 
-    // How to Play button
+    // Daily Challenge button
+    const daily = DailyChallenge.load();
+    const dailySub = daily.best > 0
+      ? `${DailyChallenge.displayDate()} — best: ${daily.best.toLocaleString()}  ·  ${daily.streak}d streak`
+      : `${DailyChallenge.displayDate()} — same board for everyone`;
     createButton(this, { x: width / 2, y: btnY + 160, width: btnWidth, height: btnHeight, radius: 12,
+      text: 'DAILY CHALLENGE', subtext: dailySub,
+      iconFn: (s, bx, by) => Icons.badge(s, bx, by, 18, 0x00e5ff),
+      callback: () => this.scene.start('GameScene', { mode: 'daily' }),
+    });
+
+    // How to Play button
+    createButton(this, { x: width / 2, y: btnY + 240, width: btnWidth, height: btnHeight, radius: 12,
       text: 'HOW TO PLAY', subtext: 'Tips, controls, power-ups',
       iconFn: (s, bx, by) => Icons.help(s, bx, by, 18, 0xffffff),
       callback: () => this.scene.start('TipsScene'),
@@ -614,7 +763,7 @@ class TitleScene extends Phaser.Scene {
     // Career Stats button
     const career = CareerStats.load();
     if (career.gamesPlayed > 0) {
-      createButton(this, { x: width / 2, y: btnY + 240, width: btnWidth, height: btnHeight, radius: 12,
+      createButton(this, { x: width / 2, y: btnY + 320, width: btnWidth, height: btnHeight, radius: 12,
         text: 'CAREER STATS', subtext: `${career.gamesPlayed} games — ${career.totalPops.toLocaleString()} pops`,
         iconFn: (s, bx, by) => Icons.crown(s, bx, by, 18, 0xffffff),
         callback: () => this.scene.start('StatsScene'),
@@ -624,16 +773,28 @@ class TitleScene extends Phaser.Scene {
     // Achievements button
     const achCount = Achievements.count();
     const achTotal = ACHIEVEMENTS.length;
-    createButton(this, { x: width / 2, y: btnY + 320, width: btnWidth, height: btnHeight, radius: 12,
+    createButton(this, { x: width / 2, y: btnY + 400, width: btnWidth, height: btnHeight, radius: 12,
       text: 'ACHIEVEMENTS', subtext: `${achCount} / ${achTotal} unlocked`,
       iconFn: (s, bx, by) => Icons.badge(s, bx, by, 18, achCount > 0 ? 0xf1c40f : 0x555555),
       callback: () => this.scene.start('AchievementsScene'),
     });
 
+    // The Crew button — character gallery
+    const crewKeys = ['kira', 'blaze', 'ronin', 'empress'];
+    const crewUnlocked = crewKeys.filter(k => {
+      const c = window.characters?.[k];
+      return c && career.bestStreak >= c.streakRequired;
+    }).length;
+    createButton(this, { x: width / 2, y: btnY + 480, width: btnWidth, height: btnHeight, radius: 12,
+      text: 'THE CREW', subtext: `${crewUnlocked} / ${crewKeys.length} characters unlocked`,
+      iconFn: (s, bx, by) => Icons.star(s, bx, by, 18, crewUnlocked > 0 ? 0xff6b35 : 0x555555),
+      callback: () => this.scene.start('CrewScene'),
+    });
+
     // Hall of Fame button
     const hofEntries = HallOfFame.load();
     if (hofEntries.length > 0) {
-      createButton(this, { x: width / 2, y: btnY + 400, width: btnWidth, height: btnHeight, radius: 12,
+      createButton(this, { x: width / 2, y: btnY + 560, width: btnWidth, height: btnHeight, radius: 12,
         text: 'HALL OF FAME', subtext: `Top score: ${hofEntries[0].score.toLocaleString()} — ${hofEntries.length} entries`,
         iconFn: (s, bx, by) => Icons.star(s, bx, by, 18, 0xf1c40f),
         callback: () => this.scene.start('HallOfFameScene'),
@@ -642,7 +803,7 @@ class TitleScene extends Phaser.Scene {
 
     // First-time tutorial check
     if (!SafeStorage.get('whatspoppin_played', null)) {
-      const tutY = (hofEntries.length > 0 ? btnY + 480 : btnY + 400);
+      const tutY = (hofEntries.length > 0 ? btnY + 640 : btnY + 560);
       createButton(this, { x: width / 2, y: tutY, width: btnWidth, height: btnHeight, radius: 12,
         text: 'TUTORIAL', subtext: 'Learn the basics step by step',
         callback: () => this.scene.start('TutorialScene'),
@@ -724,8 +885,16 @@ class GameOverScene extends Phaser.Scene {
 
   create(data) {
     const { width, height } = this.scale;
-    const { score, bestStreak, bestChain, moves, isNewHigh, mode, hofRank } = data;
+    const { score, bestStreak, bestChain, moves, isNewHigh, mode, hofRank, dailyResult, newAchievements } = data;
     this._mode = mode || 'timed';
+
+    // Show achievement toasts — staggered after score count-up finishes (2s).
+    // These were previously fired in GameScene but got destroyed by the scene transition.
+    if (newAchievements && newAchievements.length > 0) {
+      newAchievements.forEach((achId, i) => {
+        this.time.delayedCall(2000 + i * 800, () => showAchievementToast(this, achId));
+      });
+    }
 
     // Background
     const bg = this.add.graphics();
@@ -733,7 +902,8 @@ class GameOverScene extends Phaser.Scene {
     bg.fillRect(0, 0, width, height);
 
     // Game Over text — mode-aware header
-    const headerText = this._mode === 'zen' ? 'GAME OVER' : 'TIME\'S UP';
+    const headerText = this._mode === 'daily' ? `DAILY — ${DailyChallenge.displayDate()}`
+      : this._mode === 'zen' ? 'GAME OVER' : 'TIME\'S UP';
     const goText = this.add.text(width / 2, height * 0.12, headerText, {
       fontSize: '42px',
       fontFamily: UI_FONT,
@@ -798,6 +968,23 @@ class GameOverScene extends Phaser.Scene {
         textStyle('15px', hofRank <= 3 ? '#f1c40f' : '#2ecc71', { fontStyle: 'bold' }),
       ).setOrigin(0.5).setAlpha(0);
       this.tweens.add({ targets: rankBadge, alpha: 1, duration: 400, delay: 1800 });
+    }
+
+    // Daily Challenge badge
+    if (dailyResult) {
+      const dBadge = dailyResult.isNewBest ? '✦ NEW DAILY BEST' : `DAILY BEST: ${dailyResult.daily.best.toLocaleString()}`;
+      const dColor = dailyResult.isNewBest ? '#00e5ff' : '#557788';
+      const dailyBadge = this.add.text(width / 2, cardY + 120, dBadge,
+        textStyle('14px', dColor, { fontStyle: 'bold' }),
+      ).setOrigin(0.5).setAlpha(0);
+      this.tweens.add({ targets: dailyBadge, alpha: 1, duration: 400, delay: 2000 });
+      if (dailyResult.daily.streak > 1) {
+        const streakBadge = this.add.text(width / 2, cardY + 138,
+          `${dailyResult.daily.streak} day streak 🔥`,
+          textStyle('11px', '#ff6b35'),
+        ).setOrigin(0.5).setAlpha(0);
+        this.tweens.add({ targets: streakBadge, alpha: 1, duration: 400, delay: 2200 });
+      }
     }
 
     // Stats
@@ -1645,6 +1832,171 @@ class AchievementsScene extends Phaser.Scene {
 }
 
 // =============================================================
+// CREW SCENE — Character gallery with unlock status
+// =============================================================
+class CrewScene extends Phaser.Scene {
+  constructor() { super({ key: 'CrewScene' }); }
+
+  create() {
+    const { width, height } = this.scale;
+    const stats = CareerStats.load();
+    const bestStreak = stats.bestStreak || 0;
+    const gfx = this.add.graphics();
+
+    drawDarkGridBg(this);
+    drawSceneHeader(this, 'THE CREW', { color: '#ff6b35', y: 28 });
+
+    this.add.text(width / 2, 56, 'Unlock characters by hitting streak milestones',
+      textStyle('11px', '#555555', { fontStyle: 'italic' }),
+    ).setOrigin(0.5);
+
+    // Character roster — ordered by unlock tier
+    const roster = [
+      { key: 'kira',    streak: 3,  color: '#2ecc71', accent: 0x2ecc71 },
+      { key: 'blaze',   streak: 5,  color: '#f1c40f', accent: 0xf1c40f },
+      { key: 'ronin',   streak: 8,  color: '#e74c3c', accent: 0xe74c3c },
+      { key: 'empress', streak: 12, color: '#9b59b6', accent: 0x9b59b6 },
+    ];
+
+    // 2×2 grid layout
+    const cardW = (width - 50) / 2;
+    const cardH = 180;
+    const startY = 76;
+    const gapX = 10;
+    const gapY = 10;
+
+    let unlockedCount = 0;
+
+    roster.forEach((entry, i) => {
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const cx = 20 + col * (cardW + gapX);
+      const cy = startY + row * (cardH + gapY);
+      const centerX = cx + cardW / 2;
+      const char = window.characters?.[entry.key];
+      const unlocked = bestStreak >= entry.streak;
+
+      if (unlocked) unlockedCount++;
+
+      // Card background — accent border if unlocked, dim if locked
+      drawCard(gfx, {
+        x: cx, y: cy, w: cardW, h: cardH, radius: 12,
+        fillColor: unlocked ? 0x12121f : 0x0a0a12,
+        fillAlpha: unlocked ? 0.95 : 0.7,
+        borderColor: unlocked ? entry.accent : 0x222233,
+        borderAlpha: unlocked ? 0.7 : 0.3,
+        borderWidth: unlocked ? 2 : 1,
+      });
+
+      // Character drawing area
+      const charY = cy + 70;
+
+      if (char && unlocked) {
+        // Draw the full character
+        const charGfx = this.add.graphics();
+        char.draw(charGfx, centerX, charY, 0.85);
+
+        // Subtle idle bob animation
+        this.tweens.add({
+          targets: charGfx, y: -4,
+          duration: 2000 + i * 300, yoyo: true, repeat: -1,
+          ease: 'Sine.easeInOut',
+        });
+
+        // Name
+        this.add.text(centerX, cy + cardH - 42, char.name,
+          textStyle('16px', entry.color, { fontStyle: 'bold' }),
+        ).setOrigin(0.5);
+
+        // Title
+        this.add.text(centerX, cy + cardH - 24, char.title,
+          textStyle('10px', entry.color, { fontStyle: 'italic' }),
+        ).setOrigin(0.5);
+
+        // Streak badge
+        this.add.text(centerX, cy + cardH - 8, `${entry.streak}x streak`,
+          textStyle('8px', '#444444'),
+        ).setOrigin(0.5);
+      } else {
+        // Locked silhouette — draw character tinted dark
+        if (char) {
+          const silGfx = this.add.graphics();
+          silGfx.setAlpha(0.12);
+          char.draw(silGfx, centerX, charY, 0.85);
+        }
+
+        // Lock icon
+        Icons.lock(this, centerX, charY - 8, 28, 0x333344);
+
+        // Requirement text
+        const reqLabel = this.add.text(centerX, cy + cardH - 38, `${entry.streak}x STREAK`,
+          textStyle('14px', '#333344', { fontStyle: 'bold' }),
+        ).setOrigin(0.5);
+
+        this.add.text(centerX, cy + cardH - 20, 'TO UNLOCK',
+          textStyle('9px', '#222233', { fontStyle: 'bold' }),
+        ).setOrigin(0.5);
+
+        // Breathing pulse on the requirement — draws the eye
+        this.tweens.add({
+          targets: reqLabel, alpha: 0.4,
+          duration: 1500, yoyo: true, repeat: -1,
+          ease: 'Sine.easeInOut',
+        });
+      }
+    });
+
+    // Unlock progress bar
+    const progY = startY + 2 * (cardH + gapY) + 12;
+    const progW = width - 60;
+    const progH = 8;
+    const progX = 30;
+    const progress = unlockedCount / roster.length;
+
+    gfx.fillStyle(0x1a1a2e, 1);
+    gfx.fillRoundedRect(progX, progY, progW, progH, 4);
+
+    if (progress > 0) {
+      const fillGfx = this.add.graphics();
+      this.tweens.addCounter({
+        from: 0, to: progress * progW, duration: 800, delay: 300,
+        ease: 'Power2',
+        onUpdate: (tw) => {
+          fillGfx.clear();
+          fillGfx.fillStyle(0xff6b35, 0.9);
+          fillGfx.fillRoundedRect(progX, progY, Math.floor(tw.getValue()), progH, 4);
+        },
+      });
+    }
+
+    this.add.text(width / 2, progY + 18, `${unlockedCount} / ${roster.length} UNLOCKED`,
+      textStyle('11px', unlockedCount === roster.length ? '#ff6b35' : '#555555', { fontStyle: 'bold' }),
+    ).setOrigin(0.5);
+
+    // Easter egg: full roster unlocked
+    if (unlockedCount === roster.length) {
+      const completeText = this.add.text(width / 2, progY + 36, '✦ FULL ROSTER ✦',
+        textStyle('13px', '#ff6b35', { fontStyle: 'bold' }),
+      ).setOrigin(0.5).setAlpha(0);
+
+      this.tweens.add({ targets: completeText, alpha: 1, duration: 600, delay: 1000 });
+      this.tweens.add({
+        targets: completeText, scale: 1.05,
+        duration: 1200, yoyo: true, repeat: -1,
+        ease: 'Sine.easeInOut', delay: 1600,
+      });
+    }
+
+    // Back button
+    createButton(this, { x: width / 2, y: height - 36, width: 180, height: 38,
+      text: 'BACK', color: '#aaaaaa',
+      iconFn: (s, bx, by) => Icons.back(s, bx, by, 14, 0xaaaaaa),
+      callback: () => this.scene.start('TitleScene'),
+    });
+  }
+}
+
+// =============================================================
 // GAME SCENE — Core gameplay
 // =============================================================
 class GameScene extends Phaser.Scene {
@@ -1665,6 +2017,7 @@ class GameScene extends Phaser.Scene {
     this.timeLeft = GAME_TIME;
     this.gameOver = false;
     this.isPaused = false;
+    this._transitioning = false;  // Scene transition lock — prevents competing scene.start() calls
     this.powerUpOverlay = null;
     this.pauseContainer = null;
     this.cascadeDepth = 0;
@@ -1672,6 +2025,14 @@ class GameScene extends Phaser.Scene {
     // Hype bar tween tracking — prevents accumulation during cascades
     this._hypeDelayedCall = null;
     this._hypeTweens = [];
+    // Daily Challenge seeded RNG — null for non-daily modes
+    this._dailyRng = this.gameMode === 'daily' ? DailyChallenge.rng() : null;
+    // Hint system — highlights a valid move after inactivity
+    this._hintTimer = null;
+    this._hintMove = null;      // { r1, c1, r2, c2 }
+    this._hintActive = false;
+    // Match preview — shows valid swap targets when a bubble is selected
+    this._previewTargets = [];   // [{ row, col, color }]
     // Fever Mode state
     this.feverMeter = 0;        // 0–100
     this.feverActive = false;
@@ -1778,11 +2139,24 @@ class GameScene extends Phaser.Scene {
         fontSize: '12px', fontFamily: UI_FONT,
         color: '#3498db',
       }).setOrigin(0.5, 0);
+    } else if (this.gameMode === 'daily') {
+      this.add.text(width / 2, HYPE_BAR_HEIGHT + 12, `DAILY — ${DailyChallenge.displayDate()}`, {
+        fontSize: '12px', fontFamily: UI_FONT,
+        color: '#00e5ff', fontStyle: 'bold',
+      }).setOrigin(0.5, 0);
     }
 
     // ---- POWER-UP OVERLAY (drawn each frame for pulsing effects) ----
     this.powerUpOverlay = this.add.graphics();
     this.powerUpOverlay.setDepth(3);
+
+    // ---- HINT OVERLAY (drawn each frame when hint is active) ----
+    this._hintGfx = this.add.graphics();
+    this._hintGfx.setDepth(4);
+
+    // ---- MATCH PREVIEW OVERLAY (drawn each frame when a bubble is selected) ----
+    this._previewGfx = this.add.graphics();
+    this._previewGfx.setDepth(5);
 
     // ---- BUILD GRID ----
     this.bubbleContainer = this.add.container(0, 0);
@@ -1856,6 +2230,50 @@ class GameScene extends Phaser.Scene {
       duration: 800, ease: 'Quad.easeOut', delay: 300,
       onComplete: () => goText.destroy(),
     });
+
+    // Start hint timer after initial delay
+    this._startHintTimer();
+
+    // ---- SCENE LIFECYCLE CLEANUP ----
+    // Phaser fires 'shutdown' when scene.restart() or scene.start(other) is
+    // called.  Without explicit cleanup, input listeners and looping timers
+    // survive across restarts — each round adds duplicates, causing phantom
+    // input handlers, runaway CPU from orphaned timers, and growing memory.
+    this.events.on('shutdown', this._onShutdown, this);
+  }
+
+  /**
+   * Central cleanup handler — called on scene shutdown/restart.
+   * Removes accumulated input listeners, cancels looping timers,
+   * kills active tweens, and clears graphics objects to prevent
+   * memory leaks across multiple game rounds.
+   */
+  _onShutdown() {
+    // ── Input listeners ──
+    this.input.off('pointerdown');
+    this.input.off('gameobjectdown', this.onPointerDown, this);
+    this.input.off('pointerup', this.onPointerUp, this);
+
+    // ── Hint system ──
+    this._clearHint();
+
+    // ── All scene timers (tip rotation, ambient particles, fever tick, etc.) ──
+    this.time.removeAllEvents();
+
+    // ── Active tweens — prevents stale callbacks from firing post-destroy ──
+    this.tweens.killAll();
+
+    // ── Hype bar tween tracking ──
+    this._hypeTweens = [];
+    this._hypeDelayedCall = null;
+
+    // ── Match preview ──
+    this._previewTargets = [];
+
+    // ── Graphics surfaces ──
+    if (this.powerUpOverlay) this.powerUpOverlay.clear();
+    if (this._hintGfx) this._hintGfx.clear();
+    if (this._previewGfx) this._previewGfx.clear();
   }
 
   // -----------------------------------------------------------
@@ -2143,6 +2561,8 @@ class GameScene extends Phaser.Scene {
 
   pauseGame() {
     this.isPaused = true;
+    this._clearHint();
+    this._clearMatchPreview();
 
     // Pause timer
     if (this.timerEvent) this.timerEvent.paused = true;
@@ -2240,7 +2660,7 @@ class GameScene extends Phaser.Scene {
     createButton(this, { x: btnX, y: cardY + 310, width: btnW, height: btnH,
       text: 'RESTART', color: '#f1c40f', container: this.pauseContainer,
       iconFn: (s, bx, by) => Icons.restart(s, bx, by, 14, 0xf1c40f),
-      callback: () => { this.cleanupPause(); window.audioEngine.stopBgBeat(); this.scene.restart({ mode: this.gameMode }); },
+      callback: () => { if (this._transitioning) return; this._transitioning = true; this.cleanupPause(); window.audioEngine.stopBgBeat(); this.scene.restart({ mode: this.gameMode }); },
     });
 
     // Exit to menu — save career stats so zen mode progress isn't lost
@@ -2248,6 +2668,8 @@ class GameScene extends Phaser.Scene {
       text: 'EXIT TO MENU', color: '#e74c3c', container: this.pauseContainer,
       iconFn: (s, bx, by) => Icons.close(s, bx, by, 14, 0xe74c3c),
       callback: () => {
+        if (this._transitioning) return;
+        this._transitioning = true;
         this.cleanupPause();
         if (!this.gameOver && (this.score > 0 || this.totalPops > 0)) {
           CareerStats.record({ score: this.score, pops: this.totalPops, bestStreak: this.bestStreak, bestChain: this.bestChain, fevers: this.feverCount });
@@ -2267,6 +2689,7 @@ class GameScene extends Phaser.Scene {
     this.time.paused = false;
 
     this.tweens.resumeAll();
+    this._startHintTimer();
     if (this.pauseContainer) {
       this.pauseContainer.destroy(true);
       this.pauseContainer = null;
@@ -2304,6 +2727,12 @@ class GameScene extends Phaser.Scene {
         }
       }
     }
+
+    // Render hint glow when active
+    this._drawHint(time);
+
+    // Render match preview indicators on valid swap targets
+    this._drawMatchPreview(time);
   }
 
   // -----------------------------------------------------------
@@ -2335,9 +2764,14 @@ class GameScene extends Phaser.Scene {
   }
 
   endGame() {
-    if (this.gameOver) return;
+    if (this.gameOver || this._transitioning) return;
     this.gameOver = true;
     this.isProcessing = true;
+
+    // Cancel hint system
+    this._clearHint();
+    // Cancel match preview
+    this._clearMatchPreview();
 
     // Cancel fever if active
     if (this.feverActive) this.deactivateFever();
@@ -2367,14 +2801,21 @@ class GameScene extends Phaser.Scene {
     // Record in Hall of Fame
     const { rank: hofRank } = HallOfFame.record(this.score, this.bestStreak, this.gameMode);
 
-    // Check achievements and show toasts for new unlocks
-    const newAchievements = Achievements.check(career);
-    newAchievements.forEach((achId, i) => {
-      this.time.delayedCall(500 + i * 800, () => showAchievementToast(this, achId));
-    });
+    // Record daily challenge
+    let dailyResult = null;
+    if (this.gameMode === 'daily') {
+      dailyResult = DailyChallenge.record(this.score);
+    }
 
-    // Transition
+    // Check achievements — pass IDs to GameOverScene so toasts survive the transition.
+    // Previously, toasts were scheduled here at 500+i*800ms but the scene transition
+    // fired at a fixed 1000ms, destroying any pending toasts for 2+ achievements.
+    const newAchievements = Achievements.check(career);
+
+    // Transition — guarded to prevent race with pause menu exit/restart
     this.time.delayedCall(1000, () => {
+      if (this._transitioning) return;
+      this._transitioning = true;
       this.scene.start('GameOverScene', {
         score: this.score,
         bestStreak: this.bestStreak,
@@ -2385,6 +2826,8 @@ class GameScene extends Phaser.Scene {
         newRecords,
         mode: this.gameMode,
         hofRank,
+        dailyResult,
+        newAchievements,
       });
     });
   }
@@ -2404,7 +2847,9 @@ class GameScene extends Phaser.Scene {
   }
 
   spawnBubble(row, col, animate = false) {
-    const colorIdx = Phaser.Math.Between(0, COLORS.length - 1);
+    const colorIdx = this._dailyRng
+      ? Math.floor(this._dailyRng() * COLORS.length)
+      : Phaser.Math.Between(0, COLORS.length - 1);
     const pos = this.gridToWorld(row, col);
 
     const bubble = this.add.image(pos.x, animate ? -50 : pos.y, `bubble_${colorIdx}`);
@@ -2468,7 +2913,9 @@ class GameScene extends Phaser.Scene {
     for (let i = 0; i < COLORS.length; i++) {
       if (!avoid.has(i)) available.push(i);
     }
-    return available[Phaser.Math.Between(0, available.length - 1)];
+    return this._dailyRng
+      ? available[Math.floor(this._dailyRng() * available.length)]
+      : available[Phaser.Math.Between(0, available.length - 1)];
   }
 
   // -----------------------------------------------------------
@@ -2476,6 +2923,7 @@ class GameScene extends Phaser.Scene {
   // -----------------------------------------------------------
   onPointerDown(pointer, bubble) {
     if (this.isProcessing || this.gameOver || this.isPaused) return;
+    this._clearHint();
     this.swipeStart = { x: pointer.x, y: pointer.y };
     this.swipeBubble = bubble;
     window.audioEngine.playSelect();
@@ -2552,6 +3000,94 @@ class GameScene extends Phaser.Scene {
       targets: bubble, scale: on ? 1.15 : 0.95,
       duration: 150, ease: 'Back.easeOut',
     });
+    // Match preview: show/clear valid swap targets
+    if (on) {
+      this._computeMatchPreview(bubble);
+    } else {
+      this._clearMatchPreview();
+    }
+  }
+
+  // -----------------------------------------------------------
+  // MATCH PREVIEW — Shows valid swap directions on selected bubble
+  // -----------------------------------------------------------
+
+  /**
+   * For each adjacent cell, simulate a swap and check for matches.
+   * Stores valid targets in _previewTargets for the render loop.
+   */
+  _computeMatchPreview(bubble) {
+    this._previewTargets = [];
+    if (!bubble || !bubble.active) return;
+    const row = bubble.getData('row');
+    const col = bubble.getData('col');
+    const colorIdx = bubble.getData('colorIdx');
+    const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+
+    for (const [dr, dc] of dirs) {
+      const nr = row + dr;
+      const nc = col + dc;
+      if (nr < 0 || nr >= GRID_ROWS || nc < 0 || nc >= GRID_COLS) continue;
+      if (!this.grid[nr]?.[nc]) continue;
+
+      if (this._trySwapForMatch(row, col, nr, nc)) {
+        this._previewTargets.push({ row: nr, col: nc, color: COLORS[colorIdx], dr, dc });
+      }
+    }
+  }
+
+  _clearMatchPreview() {
+    this._previewTargets = [];
+    if (this._previewGfx) this._previewGfx.clear();
+  }
+
+  /**
+   * Draw pulsing chevron arrows on valid swap targets.
+   * Uses a breathing sine wave for organic pulsing and the selected bubble's
+   * color to maintain visual coherence with the game's palette.
+   */
+  _drawMatchPreview(time) {
+    if (!this._previewGfx) return;
+    this._previewGfx.clear();
+    if (this._previewTargets.length === 0) return;
+
+    const pulse = 0.4 + 0.35 * Math.sin(time * 0.004);  // 0.05–0.75 opacity breathing
+    const halfSize = BUBBLE_SIZE / 2;
+
+    for (const target of this._previewTargets) {
+      const pos = this.gridToWorld(target.row, target.col);
+      const color = target.color;
+
+      // Outer glow ring — soft, color-matched
+      this._previewGfx.lineStyle(2, color, pulse * 0.6);
+      this._previewGfx.strokeCircle(pos.x, pos.y, halfSize + 2);
+
+      // Inner directional chevron pointing FROM source TOWARD target
+      // dr/dc tells us the swap direction; chevron opens toward the target
+      const chevSize = 7;
+      const offset = halfSize + 8 + Math.sin(time * 0.005) * 3;  // Subtle bounce
+      const cx = pos.x - target.dc * offset;
+      const cy = pos.y - target.dr * offset;
+
+      this._previewGfx.lineStyle(2.5, color, pulse);
+      if (target.dc !== 0) {
+        // Horizontal swap — draw < or > chevron
+        const dir = target.dc;
+        this._previewGfx.beginPath();
+        this._previewGfx.moveTo(cx - dir * chevSize, cy - chevSize);
+        this._previewGfx.lineTo(cx + dir * chevSize, cy);
+        this._previewGfx.lineTo(cx - dir * chevSize, cy + chevSize);
+        this._previewGfx.strokePath();
+      } else {
+        // Vertical swap — draw ^ or v chevron
+        const dir = target.dr;
+        this._previewGfx.beginPath();
+        this._previewGfx.moveTo(cx - chevSize, cy - dir * chevSize);
+        this._previewGfx.lineTo(cx, cy + dir * chevSize);
+        this._previewGfx.lineTo(cx + chevSize, cy - dir * chevSize);
+        this._previewGfx.strokePath();
+      }
+    }
   }
 
   // -----------------------------------------------------------
@@ -2595,6 +3131,7 @@ class GameScene extends Phaser.Scene {
               this.updateStreakUI();
               this.updateStreakProgress(0);
               this.isProcessing = false;
+              this._startHintTimer();
             }
           });
           window.audioEngine.playInvalid();
@@ -2622,34 +3159,41 @@ class GameScene extends Phaser.Scene {
     });
   }
 
+  /**
+   * Scan one axis for consecutive same-color runs and add them to a set.
+   * Parameterized so horizontal and vertical scans share a single implementation.
+   * @param {Set} matched - Accumulates "r,c" keys of matched cells
+   * @param {number} outerLen - Outer loop bound (rows for H-scan, cols for V-scan)
+   * @param {number} innerLen - Inner loop bound (cols for H-scan, rows for V-scan)
+   * @param {function} cellAt - (outer, inner) → grid cell at that position
+   * @param {function} toKey - (outer, inner) → "r,c" string
+   */
+  _scanAxisRuns(matched, outerLen, innerLen, cellAt, toKey) {
+    for (let o = 0; o < outerLen; o++) {
+      for (let i = 0; i <= innerLen - MIN_MATCH; i++) {
+        const color = cellAt(o, i)?.getData('colorIdx');
+        if (color === undefined) continue;
+        let runLen = 1;
+        while (i + runLen < innerLen && cellAt(o, i + runLen)?.getData('colorIdx') === color) runLen++;
+        if (runLen >= MIN_MATCH) {
+          for (let k = 0; k < runLen; k++) matched.add(toKey(o, i + k));
+        }
+      }
+    }
+  }
+
   findAllMatches() {
     const matched = new Set();
 
-    for (let r = 0; r < GRID_ROWS; r++) {
-      for (let c = 0; c <= GRID_COLS - MIN_MATCH; c++) {
-        const color = this.grid[r][c]?.getData('colorIdx');
-        if (color === undefined) continue;
-        let run = [{ r, c }];
-        for (let k = 1; c + k < GRID_COLS; k++) {
-          if (this.grid[r][c + k]?.getData('colorIdx') === color) run.push({ r, c: c + k });
-          else break;
-        }
-        if (run.length >= MIN_MATCH) run.forEach(p => matched.add(`${p.r},${p.c}`));
-      }
-    }
+    // Horizontal runs — outer=row, inner=col
+    this._scanAxisRuns(matched, GRID_ROWS, GRID_COLS,
+      (r, c) => this.grid[r][c],
+      (r, c) => `${r},${c}`);
 
-    for (let c = 0; c < GRID_COLS; c++) {
-      for (let r = 0; r <= GRID_ROWS - MIN_MATCH; r++) {
-        const color = this.grid[r][c]?.getData('colorIdx');
-        if (color === undefined) continue;
-        let run = [{ r, c }];
-        for (let k = 1; r + k < GRID_ROWS; k++) {
-          if (this.grid[r + k]?.[c]?.getData('colorIdx') === color) run.push({ r: r + k, c });
-          else break;
-        }
-        if (run.length >= MIN_MATCH) run.forEach(p => matched.add(`${p.r},${p.c}`));
-      }
-    }
+    // Vertical runs — outer=col, inner=row
+    this._scanAxisRuns(matched, GRID_COLS, GRID_ROWS,
+      (c, r) => this.grid[r]?.[c],
+      (c, r) => `${r},${c}`);
 
     // Group connected matches
     const groups = [];
@@ -2782,26 +3326,47 @@ class GameScene extends Phaser.Scene {
     this.totalPops += totalPopped;
 
     // Score + feedback + cascade
-    const points = this.calculateMatchScore(totalPopped, powerUpsToActivate.length);
+    const rawPoints = this.calculateMatchScore(totalPopped, powerUpsToActivate.length);
+    const applied = this.addScore(rawPoints);
     const anchor = matchGroups[0]?.[0] ?? null;
-    this.applyMatchFeedback(points, this.streak, anchor);
+    if (applied > 0) {
+      this.applyMatchFeedback(applied, this.streak, anchor);
+    }
     this.feedFever(totalPopped, this.streak);
     this.startCascadeCycle();
   }
 
   // -----------------------------------------------------------
-  // SCORING — Pure calculation, no side effects
+  // SCORING — Pure calculation, then guarded mutation
   // -----------------------------------------------------------
+
+  /**
+   * Pure score formula — returns points without touching game state.
+   * Safe to call from anywhere (replays, predictions, tests).
+   */
   calculateMatchScore(totalPopped, powerUpsActivated) {
     const baseScore = totalPopped * 10;
     const streakMultiplier = Math.min(this.streak, 10);
     const sizeBonus = totalPopped > 4 ? (totalPopped - 4) * 15 : 0;
     const powerUpBonus = powerUpsActivated * 50;
     const feverBonus = this.feverActive ? 2 : 1;
-    const points = (baseScore + sizeBonus + powerUpBonus) * streakMultiplier * feverBonus;
-    this.score += points;
+    return (baseScore + sizeBonus + powerUpBonus) * streakMultiplier * feverBonus;
+  }
+
+  /**
+   * Single mutation point for this.score.
+   * Guards against post-gameOver writes (the cascade race condition)
+   * and sanitizes through the same path used at trust boundaries.
+   * @param {number} points - Raw points to add (from calculateMatchScore)
+   * @returns {number} The sanitized points actually applied (0 if rejected)
+   */
+  addScore(points) {
+    if (this.gameOver || this.isPaused) return 0;
+    const safePoints = sanitizeScore(points);
+    if (safePoints === 0) return 0;
+    this.score = Math.min(this.score + safePoints, MAX_SCORE);
     this.scoreText.setText(`SCORE: ${this.score.toLocaleString()}`);
-    return points;
+    return safePoints;
   }
 
   // -----------------------------------------------------------
@@ -2846,6 +3411,7 @@ class GameScene extends Phaser.Scene {
           } else {
             if (!this.hasPossibleMoves()) this.reshuffleGrid();
             this.isProcessing = false;
+            this._startHintTimer();
           }
         });
       });
@@ -2882,10 +3448,18 @@ class GameScene extends Phaser.Scene {
         onComplete: () => ring.destroy(),
       });
       this.cameras.main.shake(200, 0.015);
+      // Bomb sends a heavy ripple through the whole grid
+      this.rippleNeighbors(row, col, 0.85);
+      this.spawnRippleRing(pos.x, pos.y, 0xff4444, 0.9);
     } else if (type === POWERUP_TYPES.NUKE) {
       // Full screen color flash
       this.screenFlash(0xffd700);
       this.cameras.main.shake(300, 0.02);
+      // Nuke sends maximum ripple from center
+      const centerRow = Math.floor(GRID_ROWS / 2);
+      const centerCol = Math.floor(GRID_COLS / 2);
+      this.rippleNeighbors(centerRow, centerCol, 1.0);
+      this.spawnRippleRing(pos.x, pos.y, 0xffd700, 1.0);
     }
   }
 
@@ -2974,11 +3548,89 @@ class GameScene extends Phaser.Scene {
     });
   }
 
+  // -----------------------------------------------------------
+  // RIPPLE SHOCKWAVE — Neighboring bubbles react to pops
+  // -----------------------------------------------------------
+
+  /**
+   * Send a ripple through the grid from an epicenter.
+   * Nearby bubbles wobble outward proportional to proximity,
+   * creating a connected, physical feel on every pop.
+   * @param {number} epicRow - Grid row of the pop origin
+   * @param {number} epicCol - Grid column of the pop origin
+   * @param {number} intensity - 0-1 strength (scales with streak)
+   */
+  rippleNeighbors(epicRow, epicCol, intensity) {
+    const radius = 2 + Math.floor(intensity * 2); // 2–4 cell radius
+    const wobbleScale = 0.08 + intensity * 0.12;  // 8–20% scale pulse
+    const wobblePx = 1.5 + intensity * 2.5;       // 1.5–4px displacement
+
+    for (let r = epicRow - radius; r <= epicRow + radius; r++) {
+      for (let c = epicCol - radius; c <= epicCol + radius; c++) {
+        if (r < 0 || r >= GRID_ROWS || c < 0 || c >= GRID_COLS) continue;
+        if (r === epicRow && c === epicCol) continue;
+        const b = this.grid[r]?.[c];
+        if (!b || !b.active) continue;
+
+        const dr = r - epicRow;
+        const dc = c - epicCol;
+        const dist = Math.sqrt(dr * dr + dc * dc);
+        if (dist > radius) continue;
+
+        // Falloff: closer = stronger
+        const falloff = 1 - dist / (radius + 1);
+        const pushX = (dc / dist) * wobblePx * falloff;
+        const pushY = (dr / dist) * wobblePx * falloff;
+        const sclBump = 1 + wobbleScale * falloff;
+        const delay = Math.floor(dist * 35); // ripple propagation delay
+
+        this.tweens.add({
+          targets: b,
+          x: b.x + pushX, y: b.y + pushY,
+          scaleX: sclBump, scaleY: sclBump,
+          duration: 120, delay,
+          ease: 'Sine.easeOut',
+          yoyo: true,
+        });
+      }
+    }
+  }
+
+  /**
+   * Expanding ring graphic that emanates from a pop point.
+   * Color-matched to the popped bubble, radius scales with intensity.
+   * @param {number} x - World X
+   * @param {number} y - World Y
+   * @param {number} color - Hex tint color
+   * @param {number} intensity - 0-1 strength
+   */
+  spawnRippleRing(x, y, color, intensity) {
+    const ring = this.add.graphics();
+    ring.setDepth(9); // just below particles (10)
+    ring.lineStyle(2 + intensity * 2, color, 0.5 + intensity * 0.3);
+    ring.strokeCircle(0, 0, 1);
+    ring.setPosition(x, y);
+
+    const maxRadius = (30 + intensity * 50);
+
+    this.tweens.add({
+      targets: ring, scaleX: maxRadius, scaleY: maxRadius,
+      alpha: 0, duration: 350 + intensity * 150,
+      ease: 'Quad.easeOut',
+      onComplete: () => ring.destroy(),
+    });
+  }
+
   popBubble(bubble) {
     if (!bubble || !bubble.active) return;
     const row = bubble.getData('row');
     const col = bubble.getData('col');
     const colorIdx = bubble.getData('colorIdx');
+
+    // Ripple intensity scales with streak tier
+    const intensity = Math.min(this.streak / 12, 1);
+    this.rippleNeighbors(row, col, intensity);
+    this.spawnRippleRing(bubble.x, bubble.y, COLORS[colorIdx], intensity);
 
     this.spawnPopParticles(bubble.x, bubble.y, COLORS[colorIdx]);
 
@@ -3203,21 +3855,7 @@ class GameScene extends Phaser.Scene {
   // POSSIBLE MOVES + RESHUFFLE
   // -----------------------------------------------------------
   hasPossibleMoves() {
-    for (let r = 0; r < GRID_ROWS; r++) {
-      for (let c = 0; c < GRID_COLS; c++) {
-        if (c + 1 < GRID_COLS) {
-          this.swapGridData(r, c, r, c + 1);
-          if (this.findAllMatches().length > 0) { this.swapGridData(r, c, r, c + 1); return true; }
-          this.swapGridData(r, c, r, c + 1);
-        }
-        if (r + 1 < GRID_ROWS) {
-          this.swapGridData(r, c, r + 1, c);
-          if (this.findAllMatches().length > 0) { this.swapGridData(r, c, r + 1, c); return true; }
-          this.swapGridData(r, c, r + 1, c);
-        }
-      }
-    }
-    return false;
+    return this._findFirstValidMove() !== null;
   }
 
   swapGridData(r1, c1, r2, c2) {
@@ -3229,7 +3867,25 @@ class GameScene extends Phaser.Scene {
     if (b) { b.setData('row', r1); b.setData('col', c1); }
   }
 
+  /**
+   * Simulate a swap, check for matches, then revert.
+   * Centralizes the swap-check-revert pattern used by hasPossibleMoves,
+   * _findFirstValidMove, and _computeMatchPreview.
+   * @param {number} r1 - Row of first cell
+   * @param {number} c1 - Column of first cell
+   * @param {number} r2 - Row of second cell
+   * @param {number} c2 - Column of second cell
+   * @returns {boolean} True if the swap would produce at least one match
+   */
+  _trySwapForMatch(r1, c1, r2, c2) {
+    this.swapGridData(r1, c1, r2, c2);
+    const hasMatch = this.findAllMatches().length > 0;
+    this.swapGridData(r1, c1, r2, c2);
+    return hasMatch;
+  }
+
   reshuffleGrid() {
+    this._clearHint();
     // Retry shuffle until a valid board exists (one with possible moves).
     // Without this, resolveInitialMatches could leave a deadlocked grid
     // where the player has zero valid swaps — softlocking the game.
@@ -3277,6 +3933,92 @@ class GameScene extends Phaser.Scene {
   }
 
   // -----------------------------------------------------------
+  // HINT SYSTEM — Highlights a valid move after inactivity
+  // -----------------------------------------------------------
+
+  /**
+   * Find the first valid swap on the board.
+   * Returns { r1, c1, r2, c2 } or null if no moves exist.
+   */
+  _findFirstValidMove() {
+    for (let r = 0; r < GRID_ROWS; r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        if (c + 1 < GRID_COLS && this._trySwapForMatch(r, c, r, c + 1)) {
+          return { r1: r, c1: c, r2: r, c2: c + 1 };
+        }
+        if (r + 1 < GRID_ROWS && this._trySwapForMatch(r, c, r + 1, c)) {
+          return { r1: r, c1: c, r2: r + 1, c2: c };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Start (or restart) the hint countdown. */
+  _startHintTimer() {
+    this._cancelHintTimer();
+    if (this.gameOver || this.isPaused) return;
+    this._hintTimer = this.time.delayedCall(4000, () => {
+      if (this.gameOver || this.isPaused || this.isProcessing) return;
+      this._hintMove = this._findFirstValidMove();
+      this._hintActive = !!this._hintMove;
+    });
+  }
+
+  /** Cancel pending hint timer and clear active hint visuals. */
+  _clearHint() {
+    this._cancelHintTimer();
+    this._hintActive = false;
+    this._hintMove = null;
+    if (this._hintGfx) this._hintGfx.clear();
+  }
+
+  /** Cancel the delayed call without clearing visuals. */
+  _cancelHintTimer() {
+    if (this._hintTimer) {
+      this._hintTimer.remove(false);
+      this._hintTimer = null;
+    }
+  }
+
+  /**
+   * Draw hint glow rings around the two hinted bubbles.
+   * Called every frame from update() — uses sin(time) for breathing pulse.
+   */
+  _drawHint(time) {
+    if (!this._hintGfx) return;
+    this._hintGfx.clear();
+    if (!this._hintActive || !this._hintMove) return;
+
+    const { r1, c1, r2, c2 } = this._hintMove;
+    const b1 = this.grid[r1]?.[c1];
+    const b2 = this.grid[r2]?.[c2];
+    if (!b1 || !b2 || !b1.active || !b2.active) {
+      this._clearHint();
+      return;
+    }
+
+    // Breathing pulse: 0.25 → 0.65 alpha, smooth sine wave
+    const pulse = 0.25 + 0.4 * (0.5 + 0.5 * Math.sin(time * 0.004));
+    const radius = BUBBLE_SIZE * 0.55 + 2 * Math.sin(time * 0.003);
+
+    // Draw glowing rings around both hint bubbles
+    [b1, b2].forEach(b => {
+      const color = COLORS[b.getData('colorIdx')] || 0xffffff;
+      // Outer soft glow
+      this._hintGfx.lineStyle(4, color, pulse * 0.4);
+      this._hintGfx.strokeCircle(b.x, b.y, radius + 3);
+      // Inner bright ring
+      this._hintGfx.lineStyle(2, 0xffffff, pulse);
+      this._hintGfx.strokeCircle(b.x, b.y, radius);
+    });
+
+    // Connecting line — subtle directional hint
+    this._hintGfx.lineStyle(1, 0xffffff, pulse * 0.3);
+    this._hintGfx.lineBetween(b1.x, b1.y, b2.x, b2.y);
+  }
+
+  // -----------------------------------------------------------
   // AMBIENT PARTICLES
   // -----------------------------------------------------------
   spawnAmbientParticles() {
@@ -3315,7 +4057,7 @@ const config = {
     mode: Phaser.Scale.FIT,
     autoCenter: Phaser.Scale.CENTER_BOTH,
   },
-  scene: [BootScene, TitleScene, TutorialScene, TipsScene, StatsScene, ScanScene, AchievementsScene, GameScene, GameOverScene, HallOfFameScene],
+  scene: [BootScene, TitleScene, TutorialScene, TipsScene, StatsScene, ScanScene, AchievementsScene, CrewScene, GameScene, GameOverScene, HallOfFameScene],
 };
 
 const game = new Phaser.Game(config);
